@@ -105,6 +105,7 @@ class ConversationContext:
         self.safe_word_verified = False
         self.contacts_notified = []
         self.first_responder = None
+        self.covert_codes: List[Dict] = []
 
     def add_message(self, role: str, content: str):
         self.messages.append({

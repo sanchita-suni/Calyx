@@ -17,6 +17,7 @@ import config
 from models import CalyxState, UserProfile, LocationStore
 from models.voice_profiles import SAFE_WORD
 from services.control_tags import TagStreamParser, strip_tags
+from services import covert_codes
 
 
 class GroqService:
@@ -338,6 +339,28 @@ You're here to help {contact_name} understand and respond to the emergency. Be w
 
         if any(w in text_lower for w in ["hurt", "bleeding", "injured"]):
             ctx.key_facts["injuries"] = "Injury reported"
+
+        covert_context = self.state.mode == "COVERT" or ctx.key_facts.get("code_used") == "covert"
+        if covert_context or covert_codes.looks_like_order(text):
+            found = covert_codes.decode_order(text)
+            if found or covert_context:
+                ctx.key_facts["code_used"] = "covert"
+            known = {c["code"] for c in ctx.covert_codes}
+            ctx.covert_codes += [c for c in found if c["code"] not in known]
+            codes = {c["code"] for c in ctx.covert_codes}
+            if "armed" in codes:
+                ctx.key_facts["weapons"] = "Covert code: attacker may be armed"
+                ctx.threat_level = max(ctx.threat_level, 8)
+            if "injured" in codes:
+                ctx.key_facts["injuries"] = "Covert code: someone is injured"
+                ctx.threat_level = max(ctx.threat_level, 7)
+            if ctx.key_facts.get("code_used") == "covert":
+                user_name = UserProfile.get_name()
+                ctx.detected_scenario = "COVERT_DISTRESS"
+                ctx.threat_level = max(ctx.threat_level, 6)
+                ctx.situation_summary = f"{user_name} used the covert pizza-order code: they cannot speak freely"
+                if ctx.covert_codes:
+                    ctx.situation_summary += f" ({covert_codes.summary(ctx.covert_codes)})"
 
         if "i'm fine" in text_lower and ctx.threat_level > 5:
             ctx.key_facts["coercion_detected"] = True
