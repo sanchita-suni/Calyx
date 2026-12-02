@@ -16,7 +16,8 @@ the rate-limit headers on each response.
 The free tier also caps tokens per day per model (200,000 for qwen/qwen3.8-27b,
 about 100 agent requests), and that cap is not in the headers. When it is hit
 the runner saves the finished cases to results/<label>.partial.json and stops;
-run the same command with --resume later to continue.
+run the same command with --resume later to continue. With --wait it sleeps
+until the quota refills (about 8,300 tokens an hour) and carries on.
 """
 
 import argparse
@@ -379,6 +380,8 @@ async def main():
     ap.add_argument("--only", nargs="*", help="case ids to run (separated by spaces)")
     ap.add_argument("--resume", action="store_true",
                     help="continue results/<label>.partial.json after a daily-quota stop")
+    ap.add_argument("--wait", action="store_true",
+                    help="when the daily quota runs out, sleep until it refills instead of stopping")
     args = ap.parse_args()
 
     suite = yaml.safe_load(open(os.path.join(HERE, "scenarios.yaml"), encoding="utf-8"))
@@ -442,25 +445,36 @@ async def main():
             continue
         runs = []
         for r in range(args.runs):
-            for attempt in range(3):
+            failures = 0
+            while True:
                 try:
                     turns, events = await run_once(case, suite, groq_client, limiter)
                     graded = await grade(case, turns, events, judge)
                     runs.append({**graded, "turns": turns, "events": events})
                     break
                 except DailyLimit as e:
-                    # Keep only whole cases, so a resumed run never mixes half a case.
+                    # Only whole cases are saved, so a resumed run never mixes half a case.
                     save(partial_path, final=False)
-                    log(f"STOPPED: {e}")
-                    log(f"{len(case_results)} of {len(cases)} cases saved to {partial_path}.")
-                    log(f"Continue later with: python tests/scenarios/run.py --label {args.label} "
-                        f"--split {args.split} --runs {args.runs} --resume")
-                    raise SystemExit(2)
+                    if not args.wait:
+                        log(f"STOPPED: {e}")
+                        log(f"{len(case_results)} of {len(cases)} cases saved to {partial_path}.")
+                        log(f"Continue later with: python tests/scenarios/run.py --label {args.label} "
+                            f"--split {args.split} --runs {args.runs} --resume")
+                        raise SystemExit(2)
+                    # The quota refills continuously, so wait what Groq asks plus a margin
+                    # and retry this run; quota waits never count as failures.
+                    m = re.search(r"in ([\dhms.]+);", str(e))
+                    pause = max(_seconds(m.group(1)) if m else 0, 60) + 60
+                    log(f"   {e} Waiting {round(pause / 60)} min (--wait).")
+                    limiter.daily_limit = None
+                    await asyncio.sleep(pause)
                 except TurnError as e:
+                    failures += 1
+                    if failures == 3:
+                        runs.append({"error": "Groq request failed 3 times", "passed": False})
+                        break
                     log(f"   retry {case['id']} run {r + 1}: {e}")
-                    await asyncio.sleep(20 * (attempt + 1))
-            else:
-                runs.append({"error": "Groq request failed 3 times", "passed": False})
+                    await asyncio.sleep(20 * failures)
         n_pass = sum(x["passed"] for x in runs)
         log(f"[{i}/{len(cases)}] {case['id']:32} {n_pass}/{len(runs)}  modes={[x.get('final_mode') for x in runs]}"
             f"  call={[x.get('call_signal') for x in runs]}")
