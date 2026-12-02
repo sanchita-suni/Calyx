@@ -17,8 +17,7 @@ import asyncio
 
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, FileResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 
 # Ensure backend directory is on the import path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -45,11 +44,11 @@ FRONTEND_DIR = os.path.join(os.path.dirname(BASE_DIR), "frontend")
 
 os.makedirs(STATIC_DIR, exist_ok=True)
 
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-
+# Evidence reports are not served as static files: only /download/{token}.
 calyx_state = CalyxState()
 relay = GuardianRelay(calyx_state)
-vault = EvidenceVault()
+vault = EvidenceVault(STATIC_DIR)
+SWEEP_INTERVAL_SECONDS = 3600
 
 # Pre-cached phone intro audio (generated at startup for instant playback)
 PHONE_INTRO_AUDIO = None
@@ -64,18 +63,29 @@ async def get():
     return HTMLResponse(content="Error: index.html not found.", status_code=500)
 
 
-@app.get("/download/{filename}")
-async def download_file(filename: str):
-    file_location = os.path.join(STATIC_DIR, filename)
-    if os.path.exists(file_location):
-        return FileResponse(file_location, filename=filename)
-    return {"error": "File not found"}
+@app.get("/download/{token}")
+async def download_file(token: str):
+    path = vault.path_for(token)
+    if not path:
+        return JSONResponse({"error": "Not found"}, status_code=404)
+    return FileResponse(path, media_type="application/pdf", filename="calyx-incident-report.pdf",
+                        headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex"})
+
+
+async def sweep_reports_forever():
+    while True:
+        await asyncio.sleep(SWEEP_INTERVAL_SECONDS)
+        vault.sweep()
 
 
 @app.on_event("startup")
 async def startup_event():
     global PHONE_INTRO_AUDIO
     print("[STARTUP] Calyx Safety Agent initialized")
+    vault.sweep()
+    app.state.sweeper = asyncio.create_task(sweep_reports_forever())
+    if os.getenv("CALYX_SKIP_WARMUP") == "1":
+        return
     print(f"[STARTUP] Pipeline: Deepgram Nova-2 -> Groq {config.GROQ_MODEL} -> Murf Falcon")
 
     # Pre-warm Groq connection pool
@@ -168,7 +178,9 @@ async def websocket_endpoint(websocket: WebSocket):
         calls.user_activity()
         if calls.countdown_pending():
             calls.cancel()
-        if "safe" in text.lower() or "end session" in text.lower():
+        # The safe word itself is handled by the LLM path (SIGNAL_SAFE). A plain
+        # "safe" (e.g. "I don't feel safe") must not send the report out.
+        if "end session" in text.lower():
             await send_evidence(final=False)
         await transcript_queue.put(text)
 

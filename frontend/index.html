@@ -1327,7 +1327,7 @@
 
         function downloadEvidence() {
             if (evidenceFile) {
-                window.open(`/static/${evidenceFile}`, '_blank');
+                window.open(`/download/${encodeURIComponent(evidenceFile)}`, '_blank');
                 downloadToast.classList.add('hidden');
             }
         }

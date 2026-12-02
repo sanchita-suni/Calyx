@@ -9,7 +9,7 @@ __pycache__/
 *$py.class
 
 # Generated evidence reports
-static/evidence_*.pdf
+static/*.pdf
 
 # Audio artifacts
 *.wav

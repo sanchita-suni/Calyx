@@ -18,7 +18,7 @@ build/
 *.mp4
 
 # Generated evidence reports
-backend/static/evidence_*.pdf
+backend/static/*.pdf
 
 # IDE
 .vscode/

@@ -15,3 +15,6 @@ for _key in ("GROQ_API_KEY", "MURF_API_KEY", "DEEPGRAM_API_KEY",
     os.environ.setdefault(_key, "test-key-not-real")
 for _key in ("TWILIO_PHONE_NUMBER", "NGROK_DOMAIN", "EMERGENCY_CONTACT_NUMBER"):
     os.environ.setdefault(_key, "")
+
+# Never call Groq or Murf while the app starts up under test.
+os.environ.setdefault("CALYX_SKIP_WARMUP", "1")

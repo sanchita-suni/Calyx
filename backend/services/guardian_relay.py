@@ -99,12 +99,13 @@ class GuardianRelay:
         else:
             print(f"[GUARDIAN] Simulation mode - SMS: {sms_body[:100]}...")
 
-    async def send_evidence_link(self, filename, contacts: List[Dict] = None):
+    async def send_evidence_link(self, token, contacts: List[Dict] = None):
+        filename = token
         if not self.client or not self.ngrok_domain or not filename:
             return
 
         domain = self.ngrok_domain.replace("https://", "").replace("http://", "").strip("/")
-        link = f"https://{domain}/static/{filename}"
+        link = f"https://{domain}/download/{filename}"
 
         if not contacts:
             env_contact = os.getenv("EMERGENCY_CONTACT_NUMBER")
