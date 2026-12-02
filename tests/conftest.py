@@ -18,3 +18,4 @@ for _key in ("TWILIO_PHONE_NUMBER", "NGROK_DOMAIN", "EMERGENCY_CONTACT_NUMBER"):
 
 # Never call Groq or Murf while the app starts up under test.
 os.environ.setdefault("CALYX_SKIP_WARMUP", "1")
+os.environ.setdefault("INACTIVITY_CALL_SECONDS", "0")
