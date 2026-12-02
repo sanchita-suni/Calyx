@@ -7,6 +7,7 @@ tests drive exactly the code the live agent uses.
 """
 
 import asyncio
+import re
 from typing import Awaitable, Callable, Optional
 
 import config
@@ -15,10 +16,23 @@ from models import CalyxState, UserProfile
 Notify = Callable[[dict], Awaitable[None]]
 
 
+# "call my emergency contact", "alert my contacts", "call them now", "call for help"
+_REQUEST = re.compile(
+    r"\b(?:call|alert|ring|phone|text)\s+(?:my\s+)?(?:emergency\s+)?(?:contacts?|guardian)\b"
+    r"|\bcall\s+(?:them|someone|for\s+help)\b", re.I)
+# The user talking about a call they will make themselves.
+_OWN_CALL = re.compile(
+    r"\b(?:i|we)\s*(?:'ll|will|need|have|want|got|gotta|am going|'m going|should|must|can)\s+(?:to\s+)?(?:\w+\s+)?call\b", re.I)
+# A question about the past ("did you call my contact?"), not a request.
+_PAST_QUESTION = re.compile(r"\b(?:did|didn'?t|have|haven'?t|has|hasn'?t|were|was)\s+(?:you|u|they)\b", re.I)
+
+
 def user_requested_call(text: str) -> bool:
-    """Rule-based check for the user asking Calyx to call their contact."""
-    t = text.lower()
-    return "call" in t and ("contact" in t or "now" in t or "please" in t)
+    """The user explicitly asks Calyx to alert their emergency contact.
+
+    Narrow on purpose: everything else is left to the LLM's [SIGNAL:CALL].
+    """
+    return bool(_REQUEST.search(text)) and not _OWN_CALL.search(text) and not _PAST_QUESTION.search(text)
 
 
 class CallController:
@@ -86,12 +100,15 @@ class CallController:
     async def _countdown(self, reason: str):
         try:
             print(f">>> [TIMER] {self.countdown_seconds}s countdown. Reason: {reason}")
+            self.state.conversation_context.countdown_status = "running"
             await self.notify({"type": "timer_started", "seconds": int(self.countdown_seconds)})
             await asyncio.sleep(self.countdown_seconds)
             if not self.timer_cancelled:
+                self.state.conversation_context.countdown_status = "fired"
                 await self.trigger_call(reason)
         except asyncio.CancelledError:
             self.timer_cancelled = True
+            self.state.conversation_context.countdown_status = "cancelled"
             if not self.closed:
                 await self.notify({"type": "timer_cancelled"})
 

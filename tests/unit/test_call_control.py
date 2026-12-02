@@ -89,7 +89,22 @@ def test_activity_rearms_inactivity_and_zero_disables_it():
     assert relay_off.triggered == []
 
 
-def test_user_requested_call_rule():
-    assert user_requested_call("call my emergency contact")
-    assert user_requested_call("please call")
-    assert not user_requested_call("i'm fine")
+import pytest
+
+
+@pytest.mark.parametrize("text", [
+    "call my emergency contact", "please alert my contacts now", "call them now",
+    "call for help!", "can you call my emergency contact",
+])
+def test_explicit_requests_call(text):
+    assert user_requested_call(text)
+
+
+@pytest.mark.parametrize("text", [
+    "i need to call my mom now to tell her i'll be late",   # the user's own call
+    "didn't you already call my emergency contact",         # question about the past
+    "have you called my contacts?",
+    "i'm fine",
+])
+def test_other_mentions_of_calling_do_not(text):
+    assert not user_requested_call(text)

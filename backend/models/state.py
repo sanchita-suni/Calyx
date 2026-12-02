@@ -106,6 +106,27 @@ class ConversationContext:
         self.contacts_notified = []
         self.first_responder = None
         self.covert_codes: List[Dict] = []
+        # What the app has actually done, so the agent can answer "did you call?"
+        self.turn = 0
+        self.alerts: List[Dict] = []          # filled by GuardianRelay
+        self.countdown_status = None          # None | "running" | "cancelled" | "fired"
+        self.asked_call_turn = None           # turn on which the agent asked about calling
+
+    def record_alert(self, kind: str, to: str = "", ok: bool = True, detail: str = ""):
+        """kind: sms | call | call_answered | not_sent | failed"""
+        self.alerts.append({
+            "kind": kind, "to": to, "ok": ok, "detail": detail, "turn": self.turn,
+            "at": datetime.datetime.now().strftime("%H:%M:%S"),
+        })
+
+    def alerts_summary(self) -> str:
+        if not self.alerts:
+            return "none. Nobody has been texted or called yet."
+        words = {"sms": "SMS sent to", "call": "phone call placed to", "call_answered": "phone call answered by",
+                 "not_sent": "alert NOT sent (telephony not configured) for", "failed": "alert FAILED for"}
+        parts = [f"{words.get(a['kind'], a['kind'])} {a['to'] or 'the emergency contact'} (turn {a['turn']})"
+                 for a in self.alerts]
+        return "; ".join(parts) + "."
 
     def add_message(self, role: str, content: str):
         self.messages.append({
