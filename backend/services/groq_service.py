@@ -1,5 +1,5 @@
 """
-Groq LLM service (Llama 3.1 8B Instant).
+Groq LLM service (model set by GROQ_MODEL in backend/.env).
 
 Handles crisis classification, mode switching, and conversational AI
 for both browser sessions and phone relay calls. Outputs inline control
@@ -13,8 +13,10 @@ from typing import AsyncGenerator
 
 from groq import AsyncGroq
 
+import config
 from models import CalyxState, UserProfile, LocationStore
 from models.voice_profiles import SAFE_WORD
+from services.control_tags import TagStreamParser, strip_tags
 
 
 class GroqService:
@@ -229,18 +231,21 @@ You're here to help {contact_name} understand and respond to the emergency. Be w
                 self.memory = [self.memory[0]] + self.memory[-29:]
 
             completion = await self.client.chat.completions.create(
-                model="llama-3.1-8b-instant",
+                model=config.GROQ_MODEL,
                 messages=self.memory,
                 stream=True,
                 temperature=0.35,
-                max_tokens=150,
+                max_tokens=config.GROQ_MAX_TOKENS,
+                **config.groq_extra_args(),
             )
 
-            buffer = ""
+            parser = TagStreamParser()
             full_response = ""
             first_token = True
 
             async for chunk in completion:
+                if not chunk.choices:
+                    continue
                 content = chunk.choices[0].delta.content
                 if content:
                     if first_token:
@@ -249,46 +254,18 @@ You're here to help {contact_name} understand and respond to the emergency. Be w
                         print(f"[GROQ] First token: {latency}ms")
                         first_token = False
 
-                    buffer += content
                     full_response += content
+                    for event in parser.feed(content):
+                        out = self._handle_event(event)
+                        if out is not None:
+                            yield out
 
-                    if "]" in buffer:
-                        modes = re.findall(r"\[MODE:([A-Z]+)(?::(\w+))?\]", buffer)
-                        for m in modes:
-                            mode, persona = m[0], m[1] or None
-                            if mode == "STEALTH":
-                                self.state.set_mode("STEALTH")
-                            elif mode == "DECOY":
-                                self.state.set_mode("DECOY", persona or "friend")
-                            elif mode == "COVERT":
-                                self.state.set_mode("COVERT")
-                                self.state.conversation_context.key_facts["code_used"] = "covert"
-                            elif mode == "CALM":
-                                self.state.set_mode("CALM")
-                            elif mode == "MEDICAL":
-                                self.state.set_mode("MEDICAL")
-                            elif mode == "URGENT":
-                                self.state.set_mode("URGENT")
-                            elif mode == "DEFAULT":
-                                self.state.set_mode("DEFAULT")
+            for event in parser.flush():
+                out = self._handle_event(event)
+                if out is not None:
+                    yield out
 
-                        if "[SIGNAL:CALL]" in buffer:
-                            yield b"SIGNAL_CALL"
-                            self.state.conversation_context.key_facts["time_critical"] = True
-                        if "[SIGNAL:TIMER]" in buffer:
-                            yield b"SIGNAL_TIMER"
-
-                        buffer = re.sub(r"\[MODE:[A-Z]+(?::\w+)?\]", "", buffer)
-                        buffer = re.sub(r"\[SIGNAL:[A-Z]+\]", "", buffer)
-
-                    if buffer and "[" not in buffer:
-                        yield buffer
-                        buffer = ""
-
-            if buffer:
-                yield buffer
-
-            clean = re.sub(r"\[(?:MODE|SIGNAL):[^\]]+\]", "", full_response).strip()
+            clean = strip_tags(full_response)
             self.memory.append({"role": "assistant", "content": full_response})
 
             if not self.state.is_phone_call:
@@ -301,6 +278,32 @@ You're here to help {contact_name} understand and respond to the emergency. Be w
         except Exception as e:
             print(f"[GROQ] Error: {e}")
             yield "I'm here. Tell me what's happening."
+
+    def _handle_event(self, event):
+        """Apply a parser event; return what the caller should receive (or None)."""
+        kind = event[0]
+        if kind == "text":
+            return event[1]
+        if kind == "mode":
+            self.apply_mode(event[1], event[2])
+            return None
+        if kind == "signal":
+            if event[1] == "CALL":
+                self.state.conversation_context.key_facts["time_critical"] = True
+                return b"SIGNAL_CALL"
+            if event[1] == "TIMER":
+                return b"SIGNAL_TIMER"
+        return None
+
+    def apply_mode(self, mode: str, persona: str = None):
+        """Switch the session's mode (and so its Murf voice profile)."""
+        if mode == "DECOY":
+            self.state.set_mode("DECOY", persona or "friend")
+        elif mode == "COVERT":
+            self.state.set_mode("COVERT")
+            self.state.conversation_context.key_facts["code_used"] = "covert"
+        elif mode in ("STEALTH", "CALM", "MEDICAL", "URGENT", "DEFAULT"):
+            self.state.set_mode(mode)
 
     async def _analyze_context(self, text: str):
         """Keyword-based scenario detection to update threat level and summary."""

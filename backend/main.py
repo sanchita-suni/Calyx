@@ -23,6 +23,8 @@ from fastapi.staticfiles import StaticFiles
 # Ensure backend directory is on the import path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import config  # loads backend/.env before the services read their keys
+
 from models import CalyxState, ConversationContext, UserProfile, LocationStore
 from services import (
     DeepgramService,
@@ -32,6 +34,8 @@ from services import (
     GuardianRelay,
     EvidenceVault,
 )
+from services.agent import respond
+from services.call_control import CallController
 
 app = FastAPI(title="Calyx", description="Emotionally Adaptive Crisis Companion")
 
@@ -72,7 +76,7 @@ async def download_file(filename: str):
 async def startup_event():
     global PHONE_INTRO_AUDIO
     print("[STARTUP] Calyx Safety Agent initialized")
-    print("[STARTUP] Pipeline: Deepgram Nova-2 -> Groq Llama 3.1 -> Murf Falcon")
+    print(f"[STARTUP] Pipeline: Deepgram Nova-2 -> Groq {config.GROQ_MODEL} -> Murf Falcon")
 
     # Pre-warm Groq connection pool
     try:
@@ -80,9 +84,10 @@ async def startup_event():
         from groq import AsyncGroq
         groq_client = AsyncGroq()
         await groq_client.chat.completions.create(
-            model="llama-3.1-8b-instant",
+            model=config.GROQ_MODEL,
             messages=[{"role": "user", "content": "hi"}],
-            max_tokens=1
+            max_tokens=1,
+            **config.groq_extra_args(),
         )
         print("[STARTUP] Groq LLM warmed up")
     except Exception as e:
@@ -134,90 +139,37 @@ async def websocket_endpoint(websocket: WebSocket):
     tts_service = MurfService(calyx_state)
     transcript_queue = asyncio.Queue()
     text_queue = asyncio.Queue()
-    sos_task = None
-    inactivity_task = None
     websocket_open = True
     silent_mode = False
-    timer_cancelled = False
 
-    # -- Helper: trigger emergency call --
-    async def trigger_call(reason: str = "emergency"):
-        print(f">>> [MAIN] Triggering Call... Reason: {reason}")
-        user_name = UserProfile.get_name()
-
-        existing_summary = calyx_state.conversation_context.situation_summary
-        if existing_summary:
-            context_str = existing_summary
-        else:
-            ctx_msgs = calyx_state.conversation_context.messages
-            if ctx_msgs:
-                user_msgs = [m['content'] for m in ctx_msgs[-5:] if m['role'] == 'user' and len(m['content']) > 5]
-                if user_msgs:
-                    context_str = f"{user_name}: " + ". ".join(user_msgs[-2:])[:150]
-                else:
-                    context_str = f"{user_name} triggered {reason}"
-            else:
-                context_str = f"{user_name} triggered {reason}"
-
-        calyx_state.update_incident_context(context_str)
-        contacts = UserProfile.get_contacts()
-        await relay.trigger_emergency_protocol(contacts if contacts else None)
+    async def notify(payload: dict):
         if websocket_open:
-            contact_count = len(contacts) if contacts else 1
-            await websocket.send_text(json.dumps({
-                "type": "alert_sent",
-                "message": f"Calling {contact_count} contact(s)...",
-                "contacts": contact_count
-            }))
+            await websocket.send_text(json.dumps(payload))
 
-    # -- Helper: countdown before calling --
-    async def start_call_countdown(seconds: int = 5, reason: str = "no response"):
-        nonlocal timer_cancelled
-        try:
-            timer_cancelled = False
-            print(f">>> [TIMER] {seconds}s Timer Started - Reason: {reason}")
-            if websocket_open:
-                await websocket.send_text(json.dumps({"type": "timer_started", "seconds": seconds}))
-            await asyncio.sleep(seconds)
-            if not timer_cancelled:
-                await trigger_call(reason)
-        except asyncio.CancelledError:
-            timer_cancelled = True
-            if websocket_open:
-                await websocket.send_text(json.dumps({"type": "timer_cancelled"}))
+    calls = CallController(calyx_state, relay, notify)
 
-    # -- Helper: inactivity detection --
-    async def start_inactivity_timer():
-        nonlocal inactivity_task, timer_cancelled
-        try:
-            await asyncio.sleep(10)
-            if not timer_cancelled and websocket_open and not calyx_state.call_active:
-                print(">>> [INACTIVITY] No response for 10s - triggering call")
-                await trigger_call("no response detected")
-        except asyncio.CancelledError:
-            pass
+    async def send_evidence(final: bool):
+        pdf_file = vault.generate_pdf(groq_service.memory)
+        if not final:
+            await relay.send_evidence_link(pdf_file)
+        if pdf_file and websocket_open:
+            await websocket.send_text(json.dumps({"type": "download", "file": pdf_file}))
+            if final:
+                await websocket.send_text(json.dumps({"type": "session_ended", "message": "Safe word confirmed. Session ended."}))
 
-    async def reset_inactivity_timer():
-        nonlocal inactivity_task
-        if inactivity_task and not inactivity_task.done():
-            inactivity_task.cancel()
-            try:
-                await inactivity_task
-            except asyncio.CancelledError:
-                pass
-        inactivity_task = asyncio.create_task(start_inactivity_timer())
+    async def handle_signal(signal: bytes):
+        if signal == b"SIGNAL_SAFE":
+            await send_evidence(final=True)
+        else:
+            await calls.handle_signal(signal)
 
     # -- Deepgram transcript callback --
     async def on_transcript(text):
-        nonlocal sos_task
-        await reset_inactivity_timer()
-        if sos_task and not sos_task.done():
-            sos_task.cancel()
+        calls.user_activity()
+        if calls.countdown_pending():
+            calls.cancel()
         if "safe" in text.lower() or "end session" in text.lower():
-            pdf_file = vault.generate_pdf(groq_service.memory)
-            await relay.send_evidence_link(pdf_file)
-            if websocket_open:
-                await websocket.send_text(json.dumps({"type": "download", "file": pdf_file}))
+            await send_evidence(final=False)
         await transcript_queue.put(text)
 
     try:
@@ -229,16 +181,18 @@ async def websocket_endpoint(websocket: WebSocket):
 
         # -- Task 1: Receive commands & audio from browser --
         async def receive_cmds():
-            nonlocal websocket_open, sos_task, silent_mode, timer_cancelled, inactivity_task, dg_started
+            nonlocal websocket_open, silent_mode
             try:
-                inactivity_task = asyncio.create_task(start_inactivity_timer())
+                calls.start_inactivity()
 
                 while websocket_open:
                     data = await websocket.receive()
-                    if "bytes" in data:
+                    if data.get("type") == "websocket.disconnect":
+                        break
+                    if data.get("bytes") is not None:
                         if not silent_mode and dg_started:
                             await dg_service.send_audio(data["bytes"])
-                    if "text" in data:
+                    if data.get("text") is not None:
                         try:
                             msg = json.loads(data["text"])
                             msg_type = msg.get("type", "")
@@ -258,26 +212,19 @@ async def websocket_endpoint(websocket: WebSocket):
                             elif msg_type == "text_message":
                                 text_content = msg.get("content", "").strip()
                                 if text_content:
-                                    await reset_inactivity_timer()
+                                    calls.user_activity()
                                     if "cancel" in text_content.lower():
-                                        timer_cancelled = True
-                                        if sos_task and not sos_task.done():
-                                            sos_task.cancel()
+                                        calls.cancel()
                                     await text_queue.put(text_content)
 
                             elif msg_type == "cancel_timer":
-                                timer_cancelled = True
-                                if sos_task and not sos_task.done():
-                                    sos_task.cancel()
+                                calls.cancel()
 
                             elif msg_type == "sos":
-                                await trigger_call("SOS button")
+                                await calls.trigger_call("SOS button")
 
                             elif msg_type == "end_session":
-                                pdf_file = vault.generate_pdf(groq_service.memory)
-                                await relay.send_evidence_link(pdf_file)
-                                if websocket_open:
-                                    await websocket.send_text(json.dumps({"type": "download", "file": pdf_file}))
+                                await send_evidence(final=False)
 
                         except json.JSONDecodeError:
                             # Legacy plain-text command handling
@@ -285,34 +232,28 @@ async def websocket_endpoint(websocket: WebSocket):
                             if cmd.startswith("LOC:"):
                                 LocationStore.update(cmd.split("LOC:")[1])
                             elif cmd == "TRIGGER_SOS":
-                                await trigger_call("SOS button")
+                                await calls.trigger_call("SOS button")
                             elif cmd == "END_SESSION":
-                                pdf_file = vault.generate_pdf(groq_service.memory)
-                                await relay.send_evidence_link(pdf_file)
-                                if websocket_open:
-                                    await websocket.send_text(f"DOWNLOAD:{pdf_file}")
+                                await send_evidence(final=False)
 
             except (WebSocketDisconnect, RuntimeError):
                 pass
+            finally:
+                websocket_open = False
 
         # -- Task 2: Voice AI pipeline (STT -> LLM -> TTS) --
         async def process_voice_ai():
-            nonlocal sos_task, websocket_open, timer_cancelled
             try:
                 while websocket_open:
                     user_text = await transcript_queue.get()
                     if silent_mode:
                         continue
 
-                    timer_cancelled = False
-                    calyx_state.reset_interruption()
+                    calls.begin_turn(user_text, is_voice=True)
                     if websocket_open:
                         await websocket.send_text(json.dumps({"type": "clear"}))
 
-                    if "call" in user_text.lower() and ("contact" in user_text.lower() or "now" in user_text.lower() or "please" in user_text.lower()):
-                        await trigger_call("user requested")
-
-                    text_stream = groq_service.get_streaming_response(user_text, is_text_mode=False)
+                    text_stream = respond(groq_service, user_text, is_text_mode=False)
                     audio_stream = tts_service.stream_audio(text_stream)
 
                     if calyx_state.mode_changed and websocket_open:
@@ -320,18 +261,8 @@ async def websocket_endpoint(websocket: WebSocket):
                         calyx_state.mode_changed = False
 
                     async for chunk in audio_stream:
-                        if chunk == b"SIGNAL_CALL":
-                            await trigger_call("AI requested call")
-                        elif chunk == b"SIGNAL_TIMER":
-                            if sos_task and not sos_task.done():
-                                sos_task.cancel()
-                            if not timer_cancelled:
-                                sos_task = asyncio.create_task(start_call_countdown(5, "AI safety protocol"))
-                        elif chunk == b"SIGNAL_SAFE":
-                            pdf_file = vault.generate_pdf(groq_service.memory)
-                            if pdf_file and websocket_open:
-                                await websocket.send_text(json.dumps({"type": "download", "file": pdf_file}))
-                                await websocket.send_text(json.dumps({"type": "session_ended", "message": "Safe word confirmed. Session ended."}))
+                        if chunk.startswith(b"SIGNAL_"):
+                            await handle_signal(chunk)
                         elif websocket_open and not calyx_state.interrupted:
                             await websocket.send_bytes(chunk)
             except (WebSocketDisconnect, RuntimeError):
@@ -339,31 +270,20 @@ async def websocket_endpoint(websocket: WebSocket):
 
         # -- Task 3: Text-only AI (silent/covert mode) --
         async def process_text_ai():
-            nonlocal sos_task, websocket_open, timer_cancelled
             try:
                 while websocket_open:
                     user_text = await text_queue.get()
-
-                    if "cancel" not in user_text.lower():
-                        timer_cancelled = False
-
-                    calyx_state.reset_interruption()
-
-                    if "call" in user_text.lower() and ("contact" in user_text.lower() or "now" in user_text.lower() or "please" in user_text.lower()):
-                        await trigger_call("user requested")
+                    calls.begin_turn(user_text, is_voice=False)
 
                     full_response = ""
-                    signals_triggered = []
-
+                    signals = []
                     try:
-                        async for chunk in groq_service.get_streaming_response(user_text, is_text_mode=True):
+                        async for chunk in respond(groq_service, user_text, is_text_mode=True):
                             if isinstance(chunk, bytes):
-                                if chunk == b"SIGNAL_CALL":
-                                    signals_triggered.append("call")
-                                elif chunk == b"SIGNAL_TIMER":
-                                    signals_triggered.append("timer")
-                                elif chunk == b"SIGNAL_SAFE":
-                                    signals_triggered.append("safe")
+                                if chunk == b"SIGNAL_USER_CALL":
+                                    await handle_signal(chunk)
+                                else:
+                                    signals.append(chunk)
                             else:
                                 full_response += chunk
                     except Exception as e:
@@ -371,26 +291,14 @@ async def websocket_endpoint(websocket: WebSocket):
                         full_response = "I'm here. Tell me what's happening."
 
                     if websocket_open and full_response.strip():
-                        avg_latency = calyx_state.get_avg_latency()
                         await websocket.send_text(json.dumps({
                             "type": "ai_text_response",
                             "content": full_response.strip(),
-                            "latency": avg_latency
+                            "latency": calyx_state.get_avg_latency()
                         }))
 
-                    for signal in signals_triggered:
-                        if signal == "call":
-                            await trigger_call("AI requested call")
-                        elif signal == "timer":
-                            if sos_task and not sos_task.done():
-                                sos_task.cancel()
-                            if not timer_cancelled:
-                                sos_task = asyncio.create_task(start_call_countdown(5, "AI safety protocol"))
-                        elif signal == "safe":
-                            pdf_file = vault.generate_pdf(groq_service.memory)
-                            if pdf_file and websocket_open:
-                                await websocket.send_text(json.dumps({"type": "download", "file": pdf_file}))
-                                await websocket.send_text(json.dumps({"type": "session_ended", "message": "Safe word confirmed. Session ended."}))
+                    for signal in signals:
+                        await handle_signal(signal)
 
                     if calyx_state.mode_changed and websocket_open:
                         await websocket.send_text(json.dumps({"type": "mode", "mode": calyx_state.mode}))
@@ -406,7 +314,7 @@ async def websocket_endpoint(websocket: WebSocket):
             asyncio.create_task(process_text_ai())
         ]
         try:
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 if task.exception():
                     print(f">>> [MAIN] Task exception: {task.exception()}")
@@ -420,6 +328,7 @@ async def websocket_endpoint(websocket: WebSocket):
         pass
     finally:
         websocket_open = False
+        await calls.close()
         try:
             await dg_service.stop()
         except:
