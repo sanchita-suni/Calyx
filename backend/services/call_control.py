@@ -11,7 +11,7 @@ import re
 from typing import Awaitable, Callable, Optional
 
 import config
-from models import CalyxState, UserProfile
+from models import CalyxState
 
 Notify = Callable[[dict], Awaitable[None]]
 
@@ -51,7 +51,7 @@ class CallController:
     # -- the call itself ---------------------------------------------------
 
     def _incident_summary(self, reason: str) -> str:
-        user_name = UserProfile.get_name()
+        user_name = self.state.profile.get_name()
         ctx = self.state.conversation_context
         if ctx.situation_summary:
             return ctx.situation_summary
@@ -63,7 +63,7 @@ class CallController:
     async def trigger_call(self, reason: str = "emergency"):
         print(f">>> [CALL] Triggering call. Reason: {reason}")
         self.state.update_incident_context(self._incident_summary(reason))
-        contacts = UserProfile.get_contacts()
+        contacts = self.state.profile.get_contacts()
         await self.relay.trigger_emergency_protocol(contacts if contacts else None)
         contact_count = len(contacts) if contacts else 1
         await self.notify({

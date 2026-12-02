@@ -16,7 +16,7 @@ import time
 
 from fpdf import FPDF
 
-from models import UserProfile, LocationStore
+from models import LocationStore, UserProfile
 
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{22}$")   # secrets.token_urlsafe(16)
 MAX_AGE_SECONDS = 24 * 3600
@@ -60,10 +60,13 @@ class EvidenceVault:
 
     # -- generation -----------------------------------------------------------
 
-    def generate_pdf(self, memory, user_name: str = None):
+    def generate_pdf(self, memory, profile: UserProfile = None, location: LocationStore = None,
+                     user_name: str = None):
         """Write the report and return its download token (None on failure)."""
         try:
-            user_name = user_name or UserProfile.get_name()
+            profile = profile or UserProfile()
+            location = location or LocationStore()
+            user_name = user_name or profile.get_name()
 
             pdf = FPDF()
             pdf.add_page()
@@ -73,7 +76,7 @@ class EvidenceVault:
             pdf.cell(200, 7, f"User: {user_name}", ln=1, align='C')
             pdf.cell(200, 7, f"Date: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", ln=1, align='C')
 
-            lat, lng = LocationStore.get_coords()
+            lat, lng = location.get_coords()
             if lat is not None and lng is not None:
                 pdf.cell(200, 7, f"Location: {lat}, {lng}", ln=1, align='C')
                 pdf.cell(200, 7, f"Map: https://maps.google.com/maps?q={lat},{lng}", ln=1, align='C')

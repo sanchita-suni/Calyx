@@ -33,12 +33,12 @@ def test_summary_is_readable():
 
 def test_codes_reach_the_alert_text():
     import asyncio
-    from models import CalyxState, UserProfile
+    from models import CalyxState
     from services.groq_service import GroqService
     from fakes import FakeGroqClient
 
-    UserProfile.set_name("Riya")
     state = CalyxState()
+    state.profile.set_name("Riya")
     groq = GroqService(state)
     groq.client = FakeGroqClient([["[MODE:COVERT] Sure, what size?"], ["Got it, extra spicy."]])
 

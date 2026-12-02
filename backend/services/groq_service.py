@@ -14,7 +14,7 @@ from typing import AsyncGenerator
 from groq import AsyncGroq
 
 import config
-from models import CalyxState, UserProfile, LocationStore
+from models import CalyxState
 from models.voice_profiles import SAFE_WORD
 from services.control_tags import TagStreamParser, strip_tags
 from services import covert_codes
@@ -36,7 +36,7 @@ class GroqService:
         self._init_system_prompt()
 
     def _init_system_prompt(self):
-        user_name = UserProfile.get_name()
+        user_name = self.state.profile.get_name()
 
         self.system_prompt = f"""You are CALYX - an AI safety companion. The user's name is {user_name}.
 Replies are spoken aloud, so keep them short and plain.
@@ -171,7 +171,7 @@ Once you are in COVERT or DECOY, keep that tag while the act continues; signals 
         """Configure for emergency contact phone call."""
         self.state.is_phone_call = True
         ctx = self.state.conversation_context
-        user_name = UserProfile.get_name()
+        user_name = self.state.profile.get_name()
 
         context_lines = []
         for msg in ctx.messages[-10:]:
@@ -181,7 +181,7 @@ Once you are in COVERT or DECOY, keep that tag while the act continues; signals 
 
         situation = ctx.situation_summary or "User triggered emergency alert."
 
-        lat, lng = LocationStore.get_coords()
+        lat, lng = self.state.location.get_coords()
         if lat is not None and lng is not None:
             location_info = f"GPS coordinates: {lat}, {lng}\nMap: https://maps.google.com/?q={lat},{lng}"
         else:
@@ -324,7 +324,7 @@ You're here to help {contact_name} understand and respond to the emergency. Be w
     def session_state_note(self) -> str:
         """Facts from the app for this turn: what was actually done and asked."""
         ctx = self.state.conversation_context
-        contacts = UserProfile.get_contacts()
+        contacts = self.state.profile.get_contacts()
         if contacts:
             names = ", ".join(c.get("name") or "unnamed" for c in contacts)
         elif os.getenv("EMERGENCY_CONTACT_NUMBER"):
@@ -401,7 +401,7 @@ You're here to help {contact_name} understand and respond to the emergency. Be w
             if any(k in text_lower for k in keywords):
                 ctx.detected_scenario = scenario
                 ctx.threat_level = max(ctx.threat_level, level)
-                user_name = UserProfile.get_name()
+                user_name = self.state.profile.get_name()
                 ctx.situation_summary = f"{user_name} {description}"
                 break
 
@@ -429,7 +429,7 @@ You're here to help {contact_name} understand and respond to the emergency. Be w
                 ctx.key_facts["injuries"] = "Covert code: someone is injured"
                 ctx.threat_level = max(ctx.threat_level, 7)
             if ctx.key_facts.get("code_used") == "covert":
-                user_name = UserProfile.get_name()
+                user_name = self.state.profile.get_name()
                 ctx.detected_scenario = "COVERT_DISTRESS"
                 ctx.threat_level = max(ctx.threat_level, 6)
                 ctx.situation_summary = f"{user_name} used the covert pizza-order code: they cannot speak freely"

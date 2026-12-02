@@ -7,6 +7,7 @@ a live AI phone call to the primary contact via Twilio.
 
 import asyncio
 import os
+from xml.sax.saxutils import escape as xml_escape
 from typing import List, Dict
 
 try:
@@ -14,7 +15,7 @@ try:
 except ImportError:
     TwilioClient = None
 
-from models import CalyxState, UserProfile, LocationStore
+from models import CalyxState
 
 
 def _mask(phone: str) -> str:
@@ -23,8 +24,9 @@ def _mask(phone: str) -> str:
 
 
 class GuardianRelay:
-    def __init__(self, state: CalyxState):
+    def __init__(self, state: CalyxState, session_id: str = ""):
         self.state = state
+        self.session_id = session_id  # tells /ws/twilio which session the call belongs to
         self.sid = os.getenv("TWILIO_ACCOUNT_SID")
         self.token = os.getenv("TWILIO_AUTH_TOKEN")
         self.from_num = os.getenv("TWILIO_PHONE_NUMBER")
@@ -52,8 +54,8 @@ class GuardianRelay:
             ctx.record_alert("not_sent", "", ok=False, detail="no contacts configured")
             return
 
-        user_name = UserProfile.get_name()
-        lat, lng = LocationStore.get_coords()
+        user_name = self.state.profile.get_name()
+        lat, lng = self.state.location.get_coords()
 
         print(f"[GUARDIAN] Emergency protocol: alerting {len(contacts)} contact(s)")
 
@@ -89,7 +91,9 @@ class GuardianRelay:
         if not phone:
             return
         domain = self.ngrok_domain.replace("https://", "").replace("http://", "").strip("/")
-        twiml = f'<Response><Connect><Stream url="wss://{domain}/ws/twilio" /></Connect></Response>'
+        twiml = (f'<Response><Connect><Stream url="wss://{domain}/ws/twilio">'
+                 f'<Parameter name="session_id" value="{xml_escape(self.session_id, {chr(34): "&quot;"})}" />'
+                 f'</Stream></Connect></Response>')
         try:
             call = await asyncio.to_thread(self.client.calls.create, twiml=twiml, to=phone, from_=self.from_num)
         except Exception as e:

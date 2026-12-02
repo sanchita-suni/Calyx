@@ -24,7 +24,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import config  # loads backend/.env before the services read their keys
 
-from models import CalyxState, ConversationContext, UserProfile, LocationStore
+from models import CalyxState
+from session import SessionRegistry
 from services import (
     DeepgramService,
     GroqService,
@@ -45,8 +46,7 @@ FRONTEND_DIR = os.path.join(os.path.dirname(BASE_DIR), "frontend")
 os.makedirs(STATIC_DIR, exist_ok=True)
 
 # Evidence reports are not served as static files: only /download/{token}.
-calyx_state = CalyxState()
-relay = GuardianRelay(calyx_state)
+sessions = SessionRegistry()
 vault = EvidenceVault(STATIC_DIR)
 SWEEP_INTERVAL_SECONDS = 3600
 
@@ -138,11 +138,11 @@ async def startup_event():
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
 
-    # Reset state for new session
-    calyx_state.conversation_context = ConversationContext()
-    calyx_state.mode = "DEFAULT"
-    calyx_state.call_active = False
-    print(">>> [SESSION] New session started")
+    # Everything about this user lives in their own Session: nothing is shared.
+    session = sessions.create()
+    calyx_state = session.state
+    relay = GuardianRelay(calyx_state, session_id=session.id)
+    print(f">>> [SESSION] New session started ({len(sessions)} live)")
 
     dg_service = DeepgramService(calyx_state)
     groq_service = GroqService(calyx_state)
@@ -159,7 +159,7 @@ async def websocket_endpoint(websocket: WebSocket):
     calls = CallController(calyx_state, relay, notify)
 
     async def send_evidence(final: bool):
-        pdf_file = vault.generate_pdf(groq_service.memory)
+        pdf_file = vault.generate_pdf(groq_service.memory, session.profile, session.location)
         if not final:
             await relay.send_evidence_link(pdf_file)
         if pdf_file and websocket_open:
@@ -210,12 +210,12 @@ async def websocket_endpoint(websocket: WebSocket):
                             msg_type = msg.get("type", "")
 
                             if msg_type == "user_profile":
-                                UserProfile.set_name(msg.get("name", ""))
-                                UserProfile.set_contacts(msg.get("contacts", []))
+                                session.profile.set_name(msg.get("name", ""))
+                                session.profile.set_contacts(msg.get("contacts", []))
                                 groq_service._init_system_prompt()
 
                             elif msg_type == "location":
-                                LocationStore.update(msg.get("coords", ""))
+                                session.location.update(msg.get("coords", ""))
 
                             elif msg_type == "silent_mode":
                                 silent_mode = msg.get("enabled", False)
@@ -242,7 +242,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             # Legacy plain-text command handling
                             cmd = data["text"]
                             if cmd.startswith("LOC:"):
-                                LocationStore.update(cmd.split("LOC:")[1])
+                                session.location.update(cmd.split("LOC:")[1])
                             elif cmd == "TRIGGER_SOS":
                                 await calls.trigger_call("SOS button")
                             elif cmd == "END_SESSION":
@@ -341,6 +341,7 @@ async def websocket_endpoint(websocket: WebSocket):
     finally:
         websocket_open = False
         await calls.close()
+        sessions.release(session.id)
         try:
             await dg_service.stop()
         except:
@@ -360,16 +361,10 @@ async def twilio_endpoint(websocket: WebSocket):
     await websocket.accept()
     print("[Phone] Twilio WebSocket connected")
 
-    phone_state = CalyxState()
-    phone_state.incident_context = calyx_state.incident_context
-    phone_state.conversation_context = calyx_state.conversation_context
-    phone_state.is_phone_call = True
-    dg_service = DeepgramService(phone_state)
-    twilio_service = TwilioPhoneService(phone_state)
-    groq_service = GroqService(phone_state)
-    first_responder = phone_state.conversation_context.first_responder or "there"
-    groq_service.set_phone_persona(first_responder)
-    tts_service = MurfService(phone_state)
+    # Built on the 'start' event, once we know which session the call belongs to.
+    session = None
+    phone_state = None
+    dg_service = twilio_service = groq_service = tts_service = None
 
     async def on_phone_transcript(sentence):
         try:
@@ -409,11 +404,24 @@ async def twilio_endpoint(websocket: WebSocket):
             event = msg.get('event', '')
 
             if event == 'start':
+                params = msg['start'].get('customParameters') or {}
+                session = sessions.get(params.get('session_id'))
+                if session is None:
+                    print("[Phone] Unknown or expired session: playing a generic message")
+                phone_state = session.phone_state() if session else CalyxState()
+                phone_state.is_phone_call = True
+                dg_service = DeepgramService(phone_state)
+                twilio_service = TwilioPhoneService(phone_state)
+                groq_service = GroqService(phone_state)
+                groq_service.set_phone_persona(phone_state.conversation_context.first_responder or "there")
+                tts_service = MurfService(phone_state)
                 twilio_service.stream_sid = msg['start']['streamSid']
-                print(f"[Phone] Stream started: {twilio_service.stream_sid}")
+                print("[Phone] Stream started")
+                if session:
+                    session.context.record_alert("call_answered", session.context.first_responder or "")
 
-                user_name = UserProfile.get_name()
-                situation = phone_state.conversation_context.situation_summary or "triggered an emergency alert"
+                user_name = phone_state.profile.get_name()
+                situation = phone_state.conversation_context.situation_summary or f"{user_name} triggered an emergency alert"
 
                 try:
                     if PHONE_INTRO_AUDIO:
@@ -427,7 +435,7 @@ async def twilio_endpoint(websocket: WebSocket):
                             if msg_out:
                                 await websocket.send_json(msg_out)
 
-                    details = f"{user_name} needs your help. They {situation[:100]}. I've sent you a text with their location. How can I help you help them?"
+                    details = f"{user_name} needs your help. {situation[:140].rstrip('.')}. I've sent you a text with their location. How can I help you help them?"
                     async for chunk in tts_service.generate_phone_audio(details):
                         msg_out = twilio_service.create_outgoing_audio_msg(chunk)
                         if msg_out:
@@ -435,7 +443,7 @@ async def twilio_endpoint(websocket: WebSocket):
                 except Exception as e:
                     print(f"[Phone] Error playing intro: {e}")
 
-            elif event == 'media':
+            elif event == 'media' and twilio_service is not None:
                 try:
                     if not first_media_received:
                         first_media_received = True
@@ -456,15 +464,18 @@ async def twilio_endpoint(websocket: WebSocket):
     except Exception as e:
         print(f"[Phone] Error: {e}")
     finally:
-        calyx_state.call_active = False
-        try:
-            await dg_service.stop()
-        except:
-            pass
-        try:
-            await tts_service.close()
-        except:
-            pass
+        if session:
+            session.state.call_active = False
+        if dg_service:
+            try:
+                await dg_service.stop()
+            except Exception:
+                pass
+        if tts_service:
+            try:
+                await tts_service.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
