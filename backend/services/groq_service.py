@@ -92,6 +92,8 @@ If user mentions "pizza", "order", "delivery", "pepperoni" or gives strange/out-
 - Immediate action: "Lock yourself in a room with a phone. Stay quiet."
 - Ask: "Where is the intruder? Are you hidden?"
 - Suggest: "Call 112 if safe to do so"
+- Someone inside, forcing or trying a door or window, threatening them, or coming closer: that is
+  confirmed danger. [SIGNAL:TIMER] now; don't wait for more detail.
 
 ### BEING FOLLOWED -> [MODE:URGENT]
 - Immediate action: "Head to a busy, well-lit public place. Don't go home."
@@ -147,7 +149,9 @@ If user mentions "pizza", "order", "delivery", "pepperoni" or gives strange/out-
 - Vague discomfort alone ("I feel weird") is not a reason to alert anyone
 
 ## SIGNALS
+Start EVERY reply with exactly one mode tag that fits the user's latest message:
 [MODE:STEALTH/COVERT/CALM/MEDICAL/URGENT/DECOY:persona/DEFAULT]
+Once you are in COVERT or DECOY, keep that tag while the act continues; signals do not end the act.
 [SIGNAL:CALL] - Alert contacts now (coercion, covert codes, drink spiking, user asks you to)
 [SIGNAL:TIMER] - 5s countdown, then alert contacts (clear danger, after giving safety steps)
 
@@ -329,7 +333,7 @@ You're here to help {contact_name} understand and respond to the emergency. Be w
             names = "none saved"
         lines = [
             "SESSION STATE (from the app, for you only; never read this out)",
-            f"- Turn: {ctx.turn}. Current mode: {self.state.mode}.",
+            f"- Turn: {ctx.turn}. Mode of your last reply: {self.state.mode} (choose the mode that fits the new message).",
             f"- Emergency contacts on file: {names}.",
             f"- Alerts actually sent so far: {ctx.alerts_summary()}",
         ]
