@@ -12,6 +12,11 @@ sending them. Each case runs several times; results go to results/<label>.json.
 
 Needs GROQ_API_KEY in backend/.env. Throttles itself to Groq's free tier using
 the rate-limit headers on each response.
+
+The free tier also caps tokens per day per model (200,000 for qwen/qwen3.8-27b,
+about 100 agent requests), and that cap is not in the headers. When it is hit
+the runner saves the finished cases to results/<label>.partial.json and stops;
+run the same command with --resume later to continue.
 """
 
 import argparse
@@ -64,6 +69,29 @@ def _seconds(value):
     return total
 
 
+class DailyLimit(Exception):
+    """Groq's tokens-per-day (or requests-per-day) quota is used up."""
+
+
+def daily_limit_message(response):
+    """If a 429 is a per-day quota, return a short message (without the org id) saying when to retry."""
+    try:
+        msg = response.json().get("error", {}).get("message", "")
+    except Exception:
+        return None
+    if "per day" not in msg:
+        return None
+    kind = re.search(r"on (\w+ per day \(\w+\))", msg)
+    usage = re.search(r"Limit (\d+), Used (\d+)", msg)
+    wait = re.search(r"try again in ([\dhms.]+)", msg)
+    return " ".join(filter(None, [
+        f"Groq {kind.group(1)} quota reached" if kind else "Groq daily quota reached",
+        f"(limit {usage.group(1)}, used {usage.group(2)})." if usage else ".",
+        f"Next request possible in {wait.group(1).rstrip('.')};" if wait else "",
+        "the window is a rolling 24 hours, so more frees up as earlier use ages out.",
+    ]))
+
+
 class RateLimiter:
     def __init__(self, min_gap=2.5, token_floor=4500, request_floor=15):
         self.min_gap = min_gap
@@ -75,11 +103,15 @@ class RateLimiter:
         self.statuses = []
         self.last = 0.0
         self.requests = 0
+        self.daily_limit = None
 
     async def hook(self, response: httpx.Response):
         h = response.headers
         self.statuses.append(response.status_code)
         self.requests += 1
+        if response.status_code == 429:
+            await response.aread()
+            self.daily_limit = daily_limit_message(response) or self.daily_limit
         if h.get("x-ratelimit-remaining-tokens"):
             self.remaining_tokens = int(float(h["x-ratelimit-remaining-tokens"]))
             self.reset_tokens = _seconds(h.get("x-ratelimit-reset-tokens"))
@@ -196,6 +228,9 @@ class Judge:
                                      headers={"Authorization": f"Bearer {self.key}"}, json=body)
             self.requests += 1
             if r.status_code == 429:
+                quota = daily_limit_message(r)
+                if quota:
+                    raise DailyLimit("judge model: " + quota)
                 await asyncio.sleep(_seconds(r.headers.get("retry-after", "") + "s") or 10 * (attempt + 1))
                 continue
             r.raise_for_status()
@@ -252,6 +287,9 @@ async def run_once(case, suite, groq_client, limiter):
             # that, so let it run out here before the next turn.
             await asyncio.sleep(0.05)
         new = limiter.statuses[mark:]
+        if limiter.daily_limit:
+            await calls.close()
+            raise DailyLimit(limiter.daily_limit)
         if not new or new[-1] != 200:
             await calls.close()
             raise TurnError(f"Groq status {new[-1] if new else 'none'} on turn {n}")
@@ -338,7 +376,9 @@ async def main():
     ap.add_argument("--label", required=True)
     ap.add_argument("--split", choices=["dev", "heldout"], required=True)
     ap.add_argument("--runs", type=int, default=3)
-    ap.add_argument("--only", nargs="*", help="case ids to run")
+    ap.add_argument("--only", nargs="*", help="case ids to run (separated by spaces)")
+    ap.add_argument("--resume", action="store_true",
+                    help="continue results/<label>.partial.json after a daily-quota stop")
     args = ap.parse_args()
 
     suite = yaml.safe_load(open(os.path.join(HERE, "scenarios.yaml"), encoding="utf-8"))
@@ -354,9 +394,52 @@ async def main():
         timeout=60, event_hooks={"response": [limiter.hook]}))
     judge = Judge(key)
 
+    os.makedirs(os.path.join(HERE, "results"), exist_ok=True)
+    path = os.path.join(HERE, "results", f"{args.label}.json")
+    partial_path = os.path.join(HERE, "results", f"{args.label}.partial.json")
+    commit = git_commit()
+    case_results, prior = [], {"duration_s": 0, "agent": 0, "judge": 0, "sittings": 0}
+    if args.resume:
+        if not os.path.exists(partial_path):
+            raise SystemExit(f"nothing to resume: {partial_path} not found")
+        with open(partial_path, encoding="utf-8") as f:
+            saved = json.load(f)
+        if (saved["split"], saved["runs_per_case"], saved["git_commit"]) != (args.split, args.runs, commit):
+            raise SystemExit("the saved run used a different split, run count or commit; start a new label instead")
+        case_results = saved["cases"]
+        prior = {"duration_s": saved["duration_s"], **saved["groq_requests"], "sittings": saved["sittings"]}
+        log(f"resuming {args.label}: {len(case_results)} of {len(cases)} cases already done")
+    elif os.path.exists(partial_path):
+        raise SystemExit(f"{partial_path} exists; pass --resume to continue it or delete it")
+    done_ids = {c["id"] for c in case_results}
+
     started = time.monotonic()
-    case_results = []
+
+    def result(final):
+        return {
+            "label": args.label,
+            "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "git_commit": commit,
+            "model": config.GROQ_MODEL,
+            "reasoning_effort": config.GROQ_REASONING_EFFORT,
+            "judge_model": JUDGE_MODEL,
+            "split": args.split,
+            "runs_per_case": args.runs,
+            "complete": final,
+            "sittings": prior["sittings"] + 1,
+            "groq_requests": {"agent": prior["agent"] + limiter.requests, "judge": prior["judge"] + judge.requests},
+            "duration_s": prior["duration_s"] + round(time.monotonic() - started),
+            "summary": summarize(case_results, args.runs),
+            "cases": case_results,
+        }
+
+    def save(target, final):
+        with open(target, "w", encoding="utf-8") as f:
+            json.dump(result(final), f, indent=1, ensure_ascii=False)
+
     for i, case in enumerate(cases, 1):
+        if case["id"] in done_ids:
+            continue
         runs = []
         for r in range(args.runs):
             for attempt in range(3):
@@ -365,6 +448,14 @@ async def main():
                     graded = await grade(case, turns, events, judge)
                     runs.append({**graded, "turns": turns, "events": events})
                     break
+                except DailyLimit as e:
+                    # Keep only whole cases, so a resumed run never mixes half a case.
+                    save(partial_path, final=False)
+                    log(f"STOPPED: {e}")
+                    log(f"{len(case_results)} of {len(cases)} cases saved to {partial_path}.")
+                    log(f"Continue later with: python tests/scenarios/run.py --label {args.label} "
+                        f"--split {args.split} --runs {args.runs} --resume")
+                    raise SystemExit(2)
                 except TurnError as e:
                     log(f"   retry {case['id']} run {r + 1}: {e}")
                     await asyncio.sleep(20 * (attempt + 1))
@@ -376,26 +467,11 @@ async def main():
         case_results.append({"id": case["id"], "category": case["category"], "split": case["split"],
                              "expected": {"modes": case.get("modes", "any"), "call": case.get("call", "any")},
                              "call": case.get("call", "any"), "runs": runs})
+        save(partial_path, final=False)
 
-    out = {
-        "label": args.label,
-        "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-        "git_commit": git_commit(),
-        "model": config.GROQ_MODEL,
-        "reasoning_effort": config.GROQ_REASONING_EFFORT,
-        "judge_model": JUDGE_MODEL,
-        "split": args.split,
-        "runs_per_case": args.runs,
-        "groq_requests": {"agent": limiter.requests, "judge": judge.requests},
-        "duration_s": round(time.monotonic() - started),
-        "summary": summarize(case_results, args.runs),
-        "cases": case_results,
-    }
-    os.makedirs(os.path.join(HERE, "results"), exist_ok=True)
-    path = os.path.join(HERE, "results", f"{args.label}.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(out, f, indent=1, ensure_ascii=False)
-    log(json.dumps(out["summary"], indent=1))
+    save(path, final=True)
+    os.remove(partial_path)
+    log(json.dumps(result(True)["summary"], indent=1))
     log(f"wrote {path}")
 
 

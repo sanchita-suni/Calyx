@@ -28,3 +28,6 @@ backend/static/*.pdf
 # OS
 .DS_Store
 Thumbs.db
+
+# Unfinished scenario runs (continued with --resume)
+tests/scenarios/results/*.partial.json
