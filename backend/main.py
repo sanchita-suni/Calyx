@@ -35,6 +35,7 @@ from services import (
     EvidenceVault,
 )
 from services.agent import respond
+from services.latency import TurnTimer
 from services.call_control import CallController
 
 app = FastAPI(title="Calyx", description="Emotionally Adaptive Crisis Companion")
@@ -151,6 +152,8 @@ async def websocket_endpoint(websocket: WebSocket):
     text_queue = asyncio.Queue()
     websocket_open = True
     silent_mode = False
+    voice_turns = 0
+    pending_turns = {}     # turn id -> TurnTimer waiting for the browser's playback_started
 
     async def notify(payload: dict):
         if websocket_open:
@@ -174,7 +177,7 @@ async def websocket_endpoint(websocket: WebSocket):
             await calls.handle_signal(signal)
 
     # -- Deepgram transcript callback --
-    async def on_transcript(text):
+    async def on_transcript(text, timing=None):
         calls.user_activity()
         if calls.countdown_pending():
             calls.cancel()
@@ -182,7 +185,7 @@ async def websocket_endpoint(websocket: WebSocket):
         # "safe" (e.g. "I don't feel safe") must not send the report out.
         if "end session" in text.lower():
             await send_evidence(final=False)
-        await transcript_queue.put(text)
+        await transcript_queue.put((text, timing or {}))
 
     try:
         dg_started = await dg_service.start(on_transcript, is_phone=False)
@@ -232,6 +235,13 @@ async def websocket_endpoint(websocket: WebSocket):
                             elif msg_type == "cancel_timer":
                                 calls.cancel()
 
+                            elif msg_type == "playback_started":
+                                timer = pending_turns.pop(msg.get("turn_id"), None)
+                                if timer:
+                                    timer.mark("playback_started")
+                                    timer.write(client_queue_ms=msg.get("client_queue_ms"),
+                                                output_latency_ms=msg.get("output_latency_ms"))
+
                             elif msg_type == "sos":
                                 await calls.trigger_call("SOS button")
 
@@ -255,11 +265,26 @@ async def websocket_endpoint(websocket: WebSocket):
 
         # -- Task 2: Voice AI pipeline (STT -> LLM -> TTS) --
         async def process_voice_ai():
+            nonlocal voice_turns
             try:
                 while websocket_open:
-                    user_text = await transcript_queue.get()
+                    user_text, timing = await transcript_queue.get()
                     if silent_mode:
                         continue
+
+                    # Latency: one timer per voice turn; older turns that never
+                    # started playing (interrupted) are written as they are.
+                    for old in list(pending_turns.values()):
+                        old.write(interrupted=True)
+                    pending_turns.clear()
+                    voice_turns += 1
+                    turn = TurnTimer(session.id, turn=voice_turns, first_in_session=voice_turns == 1,
+                                     model=config.GROQ_MODEL, endpointing_ms=timing.get("endpointing_ms"))
+                    if timing.get("speech_end"):
+                        turn.mark("speech_end", timing["speech_end"])
+                    turn.mark("transcript_final", timing.get("transcript_final"))
+                    calyx_state.current_turn = turn
+                    audio_started = False
 
                     calls.begin_turn(user_text, is_voice=True)
                     if websocket_open:
@@ -276,7 +301,15 @@ async def websocket_endpoint(websocket: WebSocket):
                         if chunk.startswith(b"SIGNAL_"):
                             await handle_signal(chunk)
                         elif websocket_open and not calyx_state.interrupted:
+                            if not audio_started:
+                                audio_started = True
+                                await websocket.send_text(json.dumps({"type": "turn_audio", "turn_id": turn.fields["turn"]}))
+                                turn.mark("first_audio_sent")
+                                pending_turns[turn.fields["turn"]] = turn
                             await websocket.send_bytes(chunk)
+                    calyx_state.current_turn = None
+                    if not audio_started:
+                        turn.write(no_audio=True)
             except (WebSocketDisconnect, RuntimeError):
                 pass
 
@@ -341,6 +374,11 @@ async def websocket_endpoint(websocket: WebSocket):
     finally:
         websocket_open = False
         await calls.close()
+        for timer in pending_turns.values():
+            timer.write(playback_not_reported=True)
+        relay_timer = session.context.relay_timer
+        if relay_timer and "call_placed" not in relay_timer.t:
+            relay_timer.write()
         sessions.release(session.id)
         try:
             await dg_service.stop()
@@ -419,21 +457,28 @@ async def twilio_endpoint(websocket: WebSocket):
                 print("[Phone] Stream started")
                 if session:
                     session.context.record_alert("call_answered", session.context.first_responder or "")
+                    if session.context.relay_timer:
+                        session.context.relay_timer.mark("call_answered")
 
                 user_name = phone_state.profile.get_name()
                 situation = phone_state.conversation_context.situation_summary or f"{user_name} triggered an emergency alert"
 
+                relay_timer = session.context.relay_timer if session else None
                 try:
                     if PHONE_INTRO_AUDIO:
                         msg_out = twilio_service.create_outgoing_audio_msg(PHONE_INTRO_AUDIO)
                         if msg_out:
                             await websocket.send_json(msg_out)
+                            if relay_timer:
+                                relay_timer.mark("first_ai_audio_sent")
                     else:
                         quick_intro = "Hello, this is Calyx. I'm calling about an emergency. Please hold on."
                         async for chunk in tts_service.generate_phone_audio(quick_intro):
                             msg_out = twilio_service.create_outgoing_audio_msg(chunk)
                             if msg_out:
                                 await websocket.send_json(msg_out)
+                                if relay_timer:
+                                    relay_timer.mark("first_ai_audio_sent")
 
                     details = f"{user_name} needs your help. {situation[:140].rstrip('.')}. I've sent you a text with their location. How can I help you help them?"
                     async for chunk in tts_service.generate_phone_audio(details):
@@ -466,6 +511,8 @@ async def twilio_endpoint(websocket: WebSocket):
     finally:
         if session:
             session.state.call_active = False
+            if session.context.relay_timer:
+                session.context.relay_timer.write()
         if dg_service:
             try:
                 await dg_service.stop()

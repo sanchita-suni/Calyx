@@ -77,6 +77,8 @@ class GuardianRelay:
                 await asyncio.to_thread(self.client.messages.create,
                                         body=f"Hi {name},\n\n{sms_body}", from_=self.from_num, to=phone)
                 ctx.record_alert("sms", name)
+                if ctx.relay_timer:
+                    ctx.relay_timer.mark("sms_sent")
                 print(f"[GUARDIAN] SMS sent to {name}: {_mask(phone)}")
             except Exception as e:
                 ctx.record_alert("failed", name, ok=False, detail=f"SMS: {type(e).__name__}")
@@ -104,6 +106,8 @@ class GuardianRelay:
         self.first_responder_call_sid = call.sid
         ctx.first_responder = first_contact.get("name")
         ctx.record_alert("call", first_contact.get("name", ""))
+        if ctx.relay_timer:
+            ctx.relay_timer.mark("call_placed")
         print(f"[GUARDIAN] Calling {first_contact.get('name')}: {_mask(phone)}")
 
         for contact in contacts[1:]:

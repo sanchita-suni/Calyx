@@ -31,3 +31,6 @@ Thumbs.db
 
 # Unfinished scenario runs (continued with --resume)
 tests/scenarios/results/*.partial.json
+
+# Latency logs (local measurements)
+backend/logs/

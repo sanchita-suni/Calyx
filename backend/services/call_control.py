@@ -12,6 +12,7 @@ from typing import Awaitable, Callable, Optional
 
 import config
 from models import CalyxState
+from services.latency import RelayTimer
 
 Notify = Callable[[dict], Awaitable[None]]
 
@@ -62,6 +63,12 @@ class CallController:
 
     async def trigger_call(self, reason: str = "emergency"):
         print(f">>> [CALL] Triggering call. Reason: {reason}")
+        ctx = self.state.conversation_context
+        if ctx.relay_timer is None and not self.state.call_active:
+            ctx.relay_timer = RelayTimer(getattr(self.relay, "session_id", "") or "none", reason=reason)
+            ctx.relay_timer.mark("triggered")
+            if reason == "no response detected":
+                ctx.relay_timer.mark("silence_detected", ctx.relay_timer.t["triggered"])
         self.state.update_incident_context(self._incident_summary(reason))
         contacts = self.state.profile.get_contacts()
         await self.relay.trigger_emergency_protocol(contacts if contacts else None)

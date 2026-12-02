@@ -105,6 +105,7 @@ class ConversationContext:
         self.alerts: List[Dict] = []          # filled by GuardianRelay
         self.countdown_status = None          # None | "running" | "cancelled" | "fired"
         self.asked_call_turn = None           # turn on which the agent asked about calling
+        self.relay_timer = None               # services.latency.RelayTimer once contacts are alerted
 
     def record_alert(self, kind: str, to: str = "", ok: bool = True, detail: str = ""):
         """kind: sms | call | call_answered | not_sent | failed"""
@@ -204,6 +205,7 @@ class CalyxState:
         self.conversation_context = conversation_context or ConversationContext(self.profile, self.location)
         self.decoy_persona = None
         self.latency_samples = []
+        self.current_turn = None       # services.latency.TurnTimer for the voice turn in flight
 
     @property
     def voice_id(self):

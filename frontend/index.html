@@ -677,6 +677,7 @@
         let audioQueue = [];
         let isPlaying = false;
         let currentSource = null;
+        let pendingTurnId = null;   // set by 'turn_audio'; tags the next audio chunk for latency logging
         let covertModeActive = false;
         let avgLatency = 0;
 
@@ -1084,6 +1085,7 @@
                     downloadToast.classList.remove('hidden');
                     break;
                 case 'clear': clearAudioQueue(); break;
+                case 'turn_audio': pendingTurnId = msg.turn_id; break;
             }
         }
 
@@ -1117,9 +1119,12 @@
         }
 
         async function queueAudio(buf) {
+            const turnId = pendingTurnId;
+            const receivedAt = performance.now();
+            pendingTurnId = null;
             try {
                 const decoded = await audioCtx.decodeAudioData(buf);
-                audioQueue.push(decoded);
+                audioQueue.push({ buffer: decoded, turnId, receivedAt });
                 if (!isPlaying) playNext();
             } catch (e) { console.error('Audio decode error:', e); }
         }
@@ -1127,12 +1132,22 @@
         function playNext() {
             if (!audioQueue.length) { isPlaying = false; return; }
             isPlaying = true;
+            const item = audioQueue.shift();
             const src = audioCtx.createBufferSource();
-            src.buffer = audioQueue.shift();
+            src.buffer = item.buffer;
             src.connect(audioCtx.destination);
             src.onended = playNext;
             src.start();
             currentSource = src;
+            if (item.turnId != null && socket?.readyState === WebSocket.OPEN) {
+                // Latency instrumentation: first audio of this turn started playing.
+                socket.send(JSON.stringify({
+                    type: 'playback_started',
+                    turn_id: item.turnId,
+                    client_queue_ms: Math.round(performance.now() - item.receivedAt),
+                    output_latency_ms: Math.round(((audioCtx.baseLatency || 0) + (audioCtx.outputLatency || 0)) * 1000)
+                }));
+            }
         }
 
         function clearAudioQueue() {

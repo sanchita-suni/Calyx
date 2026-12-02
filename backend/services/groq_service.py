@@ -290,6 +290,9 @@ You're here to help {contact_name} understand and respond to the emergency. Be w
                 content = chunk.choices[0].delta.content
                 if content:
                     if first_token:
+                        turn = getattr(self.state, "current_turn", None)
+                        if turn:
+                            turn.mark("llm_first_token")
                         latency = int((time.time() - t0) * 1000)
                         self.state.add_latency_sample(latency)
                         print(f"[GROQ] First token: {latency}ms")
