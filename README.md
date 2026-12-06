@@ -30,22 +30,27 @@ Standard voice assistants are loud, robotic and context-blind. In a life-threate
 
 ```mermaid
 flowchart LR
-    subgraph Browser["Browser"]
-        MIC["Microphone (16 kHz PCM)"]
-        GPS["Geolocation"]
-        UI["Chat UI, covert screens, SOS"]
-    end
-    Browser <-->|"WebSocket /ws/chat"| API["FastAPI server<br/>one Session per connection"]
-    API -->|"audio"| DG["Deepgram Nova-2<br/>speech to text"]
-    DG -->|"final transcript"| LLM["Groq LLM<br/>reply + MODE / SIGNAL tags"]
-    LLM -->|"sentences"| TTS["Murf Falcon<br/>text to speech, 24 kHz MP3"]
-    TTS -->|"audio"| API
-    API --> GR["Guardian Relay"]
-    GR -->|"SMS with GPS link"| TW["Twilio"]
-    GR -->|"outbound call"| TW
-    TW <-->|"Media Stream /ws/twilio"| PHONE["Phone AI loop at 8 kHz<br/>Deepgram nova-2-phonecall, Groq, Murf WAV"]
-    API --> EV["Evidence Vault"]
-    EV --> PDF["PDF report<br/>/download/token, deleted after 24 h"]
+    B["Browser: mic, GPS, chat UI, SOS"]
+    API["FastAPI server, one Session per connection"]
+    DG["Deepgram Nova-2, speech to text"]
+    LLM["Groq LLM, reply plus mode and signal tags"]
+    TTS["Murf Falcon, text to speech"]
+    GR["Guardian Relay"]
+    TW["Twilio, SMS and calls"]
+    PH["Phone AI loop at 8 kHz"]
+    EV["Evidence Vault, PDF report"]
+
+    B -- "WebSocket" --> API
+    API -- "audio" --> DG
+    DG -- "transcript" --> LLM
+    LLM -- "sentences" --> TTS
+    TTS -- "audio" --> API
+    API -- "reply audio" --> B
+    API --> GR
+    GR -- "SMS with GPS link" --> TW
+    GR -- "outbound call" --> TW
+    TW -- "Media Stream" --> PH
+    API --> EV
 ```
 
 Three async tasks run per browser session:
