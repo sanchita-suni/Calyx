@@ -1,6 +1,0 @@
-# Known findings in old history, kept here so the full-history scan in CI stays green.
-# The Murf key in test/find_voices.py has been revoked. test/test_output.mp3 is a saved
-# Murf JSON reply holding Murf's own expired presigned S3 URL (not a project secret).
-# Delete this file once the history rewrite has removed these commits.
-a5e65bc94800525b57c0eae8457093e3b61b9086:test/test_output.mp3:aws-access-token:1
-a5e65bc94800525b57c0eae8457093e3b61b9086:test/find_voices.py:generic-api-key:3
