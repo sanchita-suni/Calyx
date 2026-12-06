@@ -17,12 +17,8 @@ build/
 *.m4a
 *.mp4
 
-# Allow demo videos
-!Final Demo Video.mp4
-!Demo Video.mp4
-
 # Generated evidence reports
-backend/static/evidence_*.pdf
+backend/static/*.pdf
 
 # IDE
 .vscode/
@@ -32,3 +28,9 @@ backend/static/evidence_*.pdf
 # OS
 .DS_Store
 Thumbs.db
+
+# Unfinished scenario runs (continued with --resume)
+tests/scenarios/results/*.partial.json
+
+# Latency logs (local measurements)
+backend/logs/

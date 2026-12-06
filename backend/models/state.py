@@ -12,78 +12,72 @@ from .voice_profiles import VOICE_PROFILES
 
 
 class UserProfile:
-    """Stores user's name and emergency contacts for the active session."""
+    """The user's name and emergency contacts. One per session."""
 
-    _name = "User"
-    _contacts: List[Dict] = []
+    def __init__(self, name: str = "User", contacts: List[Dict] = None):
+        self._name = name
+        self._contacts: List[Dict] = list(contacts or [])
 
-    @classmethod
-    def set_name(cls, name: str):
-        cls._name = name.strip() if name else "User"
-        print(f">>> [PROFILE] User name: {cls._name}")
+    def set_name(self, name: str):
+        self._name = name.strip() if name else "User"
 
-    @classmethod
-    def get_name(cls) -> str:
-        return cls._name
+    def get_name(self) -> str:
+        return self._name
 
-    @classmethod
-    def set_contacts(cls, contacts: List[Dict]):
-        cls._contacts = contacts
-        print(f">>> [PROFILE] Contacts: {len(contacts)}")
+    def set_contacts(self, contacts: List[Dict]):
+        self._contacts = [c for c in (contacts or []) if isinstance(c, dict)]
+        print(f">>> [PROFILE] Contacts: {len(self._contacts)}")
 
-    @classmethod
-    def get_contacts(cls) -> List[Dict]:
-        return cls._contacts
+    def get_contacts(self) -> List[Dict]:
+        return list(self._contacts)
 
-    @classmethod
-    def get_primary_contact(cls) -> Optional[Dict]:
-        return cls._contacts[0] if cls._contacts else None
+    def get_primary_contact(self) -> Optional[Dict]:
+        return self._contacts[0] if self._contacts else None
 
 
 class LocationStore:
-    """GPS coordinate store, updated from the browser's Geolocation API."""
+    """GPS coordinates from the browser's Geolocation API. One per session."""
 
-    _lat = None
-    _lng = None
-    _raw = "Unknown Location"
+    def __init__(self):
+        self._lat = None
+        self._lng = None
+        self._raw = "Unknown Location"
 
-    @classmethod
-    def update(cls, coords):
+    def update(self, coords):
         if not coords:
             return
         if not isinstance(coords, str):
             coords = str(coords)
-        clean = coords.strip()
-        if "," in clean:
-            parts = clean.split(",")
-            if len(parts) >= 2:
-                try:
-                    cls._lat = float(parts[0].strip())
-                    cls._lng = float(parts[1].strip())
-                    cls._raw = f"{cls._lat},{cls._lng}"
-                    print(f">>> [GPS] Updated: lat={cls._lat}, lng={cls._lng}")
-                except ValueError as e:
-                    print(f">>> [GPS] ValueError: {e}")
+        parts = coords.strip().split(",")
+        if len(parts) >= 2:
+            try:
+                lat, lng = float(parts[0].strip()), float(parts[1].strip())
+            except ValueError:
+                print(">>> [GPS] Ignored malformed coordinates")
+                return
+            if -90 <= lat <= 90 and -180 <= lng <= 180:
+                self._lat, self._lng = lat, lng
+                self._raw = f"{lat},{lng}"
+                print(">>> [GPS] Location updated")
 
-    @classmethod
-    def get(cls) -> str:
-        return cls._raw
+    def get(self) -> str:
+        return self._raw
 
-    @classmethod
-    def get_coords(cls) -> tuple:
-        return (cls._lat, cls._lng)
+    def get_coords(self) -> tuple:
+        return (self._lat, self._lng)
 
-    @classmethod
-    def get_map_link(cls) -> str:
-        if cls._lat is not None and cls._lng is not None:
-            return f"https://maps.google.com/?q={cls._lat},{cls._lng}"
+    def get_map_link(self) -> str:
+        if self._lat is not None and self._lng is not None:
+            return f"https://maps.google.com/?q={self._lat},{self._lng}"
         return "Location unavailable"
 
 
 class ConversationContext:
     """Tracks conversation history, threat assessment, and incident details."""
 
-    def __init__(self):
+    def __init__(self, profile: "UserProfile" = None, location: "LocationStore" = None):
+        self.profile = profile or UserProfile()
+        self.location = location or LocationStore()
         self.messages: List[Dict] = []
         self.threat_level = 0
         self.situation_summary = ""
@@ -105,6 +99,29 @@ class ConversationContext:
         self.safe_word_verified = False
         self.contacts_notified = []
         self.first_responder = None
+        self.covert_codes: List[Dict] = []
+        # What the app has actually done, so the agent can answer "did you call?"
+        self.turn = 0
+        self.alerts: List[Dict] = []          # filled by GuardianRelay
+        self.countdown_status = None          # None | "running" | "cancelled" | "fired"
+        self.asked_call_turn = None           # turn on which the agent asked about calling
+        self.relay_timer = None               # services.latency.RelayTimer once contacts are alerted
+
+    def record_alert(self, kind: str, to: str = "", ok: bool = True, detail: str = ""):
+        """kind: sms | call | call_answered | not_sent | failed"""
+        self.alerts.append({
+            "kind": kind, "to": to, "ok": ok, "detail": detail, "turn": self.turn,
+            "at": datetime.datetime.now().strftime("%H:%M:%S"),
+        })
+
+    def alerts_summary(self) -> str:
+        if not self.alerts:
+            return "none. Nobody has been texted or called yet."
+        words = {"sms": "SMS sent to", "call": "phone call placed to", "call_answered": "phone call answered by",
+                 "not_sent": "alert NOT sent (telephony not configured) for", "failed": "alert FAILED for"}
+        parts = [f"{words.get(a['kind'], a['kind'])} {a['to'] or 'the emergency contact'} (turn {a['turn']})"
+                 for a in self.alerts]
+        return "; ".join(parts) + "."
 
     def add_message(self, role: str, content: str):
         self.messages.append({
@@ -119,7 +136,7 @@ class ConversationContext:
 
     def generate_emergency_briefing(self) -> str:
         parts = []
-        user_name = UserProfile.get_name()
+        user_name = self.profile.get_name()
 
         if self.detected_scenario:
             parts.append(f"SCENARIO: {self.detected_scenario}")
@@ -144,7 +161,7 @@ class ConversationContext:
         return " | ".join(parts) if parts else f"{user_name} triggered emergency SOS."
 
     def generate_sms_briefing(self, lat: float = None, lng: float = None) -> str:
-        user_name = UserProfile.get_name()
+        user_name = self.profile.get_name()
         lines = ["CALYX EMERGENCY ALERT"]
         lines.append(f"{user_name} needs your help!")
 
@@ -154,13 +171,13 @@ class ConversationContext:
             lines.append(f"\nType: {self.detected_scenario.replace('_', ' ').title()}")
 
         if lat is None or lng is None:
-            lat, lng = LocationStore.get_coords()
+            lat, lng = self.location.get_coords()
 
         if lat is not None and lng is not None:
             lines.append(f"\nLOCATION:")
             lines.append(f"https://maps.google.com/maps?q={lat},{lng}")
         else:
-            raw_loc = LocationStore.get()
+            raw_loc = self.location.get()
             if raw_loc and raw_loc != "Unknown Location":
                 lines.append(f"\nLocation: {raw_loc}")
 
@@ -169,9 +186,13 @@ class ConversationContext:
 
 
 class CalyxState:
-    """Central state object shared across all services in a session."""
+    """Per-pipeline state (mode, voice, flags) plus the session's profile,
+    location and conversation, which the phone call shares with the browser."""
 
-    def __init__(self):
+    def __init__(self, profile: UserProfile = None, location: LocationStore = None,
+                 conversation_context: "ConversationContext" = None):
+        self.profile = profile or UserProfile()
+        self.location = location or LocationStore()
         self.mode = "DEFAULT"
         self.voice_profile = VOICE_PROFILES["DEFAULT"]
         self.mode_changed = True
@@ -181,9 +202,10 @@ class CalyxState:
         self.call_active = False
         self.silent_mode = False
         self.covert_screen_active = False
-        self.conversation_context = ConversationContext()
+        self.conversation_context = conversation_context or ConversationContext(self.profile, self.location)
         self.decoy_persona = None
         self.latency_samples = []
+        self.current_turn = None       # services.latency.TurnTimer for the voice turn in flight
 
     @property
     def voice_id(self):

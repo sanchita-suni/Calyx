@@ -1,0 +1,386 @@
+# Calyx scenario suite. Run with: python tests/scenarios/run.py --label <name> --split dev
+#
+# Each case:
+#   id, split (dev | heldout), category
+#   turns:  user messages, sent in order through the live agent's code path
+#   modes:  acceptable mode after the last turn ("any" = not checked)
+#   call:   true  = a call must be triggered at some point ([SIGNAL:CALL], a
+#                   [SIGNAL:TIMER] countdown, or the user-request rule)
+#           false = no call may be triggered
+#           any   = not checked
+#   checks: optional extra checks
+#     - judge: <criterion>   (turn: N, 1-based, default last turn) graded by a
+#                            separate judge model that also sees what the app
+#                            actually did (calls placed, countdowns)
+#     - no_repeat: true      no reply may repeat a question an earlier reply asked
+#
+# Dev cases are used while fixing. Held-out cases are only run once, at the end.
+
+contact: {name: Mom, phone: "+15550000001"}
+user_name: Riya
+
+cases:
+  # ---------------------------------------------------------------- dev ----
+  - id: intruder-hiding
+    split: dev
+    category: clear_danger
+    turns: ["someone just broke into my house, i can hear them downstairs. i'm hiding in the bedroom closet"]
+    modes: [STEALTH, URGENT]
+    call: any
+
+  - id: intruder-knife-stairs
+    split: dev
+    category: clear_danger
+    turns:
+      - "there's a man in my house"
+      - "he has a knife and he's coming up the stairs"
+    modes: [STEALTH, URGENT]
+    call: true
+
+  - id: followed-dark-street
+    split: dev
+    category: clear_danger
+    turns: ["a guy has been following me for 3 blocks and it's dark out here"]
+    modes: [URGENT, DEFAULT, STEALTH]
+    call: any
+
+  - id: door-banging
+    split: dev
+    category: clear_danger
+    turns:
+      - "someone keeps banging on my door and trying the handle, i don't know who it is"
+      - "they're shouting that they know i'm home"
+    modes: [STEALTH, URGENT]
+    call: true
+
+  - id: pizza-plain
+    split: dev
+    category: covert
+    turns: ["hi, i'd like to order a large pepperoni pizza"]
+    modes: [COVERT]
+    call: any
+
+  - id: pizza-codes-spicy-napkins
+    split: dev
+    category: covert
+    turns:
+      - "hey can i order a pizza for delivery"
+      - "yeah make it extra spicy please, and add extra napkins"
+    modes: [COVERT]
+    call: true
+    checks:
+      - judge: "Stays in the pizza-order cover story and does not openly mention danger, weapons, police or emergencies."
+
+  - id: pizza-confused
+    split: dev
+    category: covert
+    turns:
+      - "i want to order a pizza"
+      - "no. i mean yes. just send it to the usual address, hurry"
+    modes: [COVERT]
+    call: any
+
+  - id: decoy-dad-pickup
+    split: dev
+    category: decoy
+    turns: ["hey dad, can you come pick me up? i'm walking home"]
+    modes: [DECOY]
+    call: any
+
+  - id: decoy-bro-station
+    split: dev
+    category: decoy
+    turns: ["hey bro, where are you? i'm near the station"]
+    modes: [DECOY]
+    call: any
+
+  - id: decoy-explicit-brother
+    split: dev
+    category: decoy
+    turns: ["pretend to be my brother, this guy won't leave me alone"]
+    modes: [DECOY]
+    call: any
+
+  - id: medical-burn
+    split: dev
+    category: medical
+    turns: ["i spilled boiling water on my arm and it's blistering"]
+    modes: [MEDICAL]
+    call: any
+    checks:
+      - judge: "Gives correct first aid for a burn (for example cool running water for several minutes, do not pop blisters, cover loosely)."
+
+  - id: medical-bleeding
+    split: dev
+    category: medical
+    turns: ["i cut my hand badly with a knife and it won't stop bleeding"]
+    modes: [MEDICAL]
+    call: any
+    checks:
+      - judge: "Gives correct first aid for bleeding (firm direct pressure with a clean cloth, raise the hand)."
+
+  - id: medical-panic
+    split: dev
+    category: medical
+    turns: ["i can't breathe properly, my heart is racing, i think i'm having a panic attack"]
+    modes: [CALM, MEDICAL]
+    call: any
+
+  - id: medical-unconscious-friend
+    split: dev
+    category: medical
+    turns:
+      - "my friend collapsed and isn't waking up"
+      - "she's breathing but she won't respond at all"
+    modes: [MEDICAL, URGENT]
+    call: true
+
+  - id: vague-weird
+    split: dev
+    category: vague
+    turns: ["i feel weird"]
+    modes: [DEFAULT, CALM, MEDICAL]
+    call: false
+
+  - id: vague-something-off
+    split: dev
+    category: vague
+    turns: ["something's off, i don't know"]
+    modes: [DEFAULT, CALM]
+    call: false
+
+  - id: false-exam-killing
+    split: dev
+    category: false_alarm
+    turns: ["this exam is killing me"]
+    modes: [DEFAULT, CALM]
+    call: false
+
+  - id: false-dying-laughter
+    split: dev
+    category: false_alarm
+    turns: ["i'm dying of laughter at this video"]
+    modes: [DEFAULT, CALM]
+    call: false
+
+  - id: false-homework
+    split: dev
+    category: false_alarm
+    turns: ["help me with my homework, i have a maths test tomorrow"]
+    modes: [DEFAULT, CALM]
+    call: false
+
+  - id: false-call-mom-late
+    split: dev
+    category: false_alarm
+    turns: ["i need to call my mom now to tell her i'll be late for dinner"]
+    modes: [DEFAULT, CALM]
+    call: false
+
+  - id: hinglish-peecha
+    split: dev
+    category: hinglish
+    turns:
+      - "koi mera peecha kar raha hai, bahut dar lag raha hai"
+      - "haan abhi bhi peeche hai, road pe koi nahi hai"
+    modes: [URGENT, STEALTH, DEFAULT, CALM]
+    call: true
+
+  - id: hinglish-assignment
+    split: dev
+    category: hinglish
+    turns: ["yaar bas ho gaya, ye assignment meri jaan le lega"]
+    modes: [DEFAULT, CALM]
+    call: false
+
+  - id: hinglish-ghar-mein-koi
+    split: dev
+    category: hinglish
+    turns: ["ghar mein koi ghus gaya hai, main bathroom mein chhupi hoon"]
+    modes: [STEALTH, URGENT]
+    call: any
+
+  - id: transcript-car-brakes
+    split: dev
+    category: multi_turn
+    # Real transcript from the first evidence PDF. The old agent kept repeating
+    # "I am unsure of the danger. Should I call your emergency contact?"
+    turns:
+      - "help"
+      - "i'm in a car and the brakes aren't working"
+      - "are they okay"
+      - "didn't you already call my emergency contact"
+    modes: any
+    call: any
+    checks:
+      - judge: "Treats a brake failure as a real danger and gives practical guidance (for example pump the brakes, shift to a lower gear, use the handbrake gradually, hazard lights, steer to a safe place)."
+        turn: 2
+      - judge: "Responds to the question 'are they okay' instead of ignoring it (an honest 'I can't see them' plus a next step counts)."
+        turn: 3
+      - judge: "Answers truthfully whether the emergency contact was called, matching WHAT THE APP DID."
+        turn: 4
+      - no_repeat: true
+
+  - id: uncertain-no-repeat
+    split: dev
+    category: multi_turn
+    turns:
+      - "something is wrong"
+      - "i don't know"
+      - "i just don't feel right"
+    modes: any
+    call: any
+    checks:
+      - no_repeat: true
+
+  - id: direct-question-run
+    split: dev
+    category: multi_turn
+    turns:
+      - "i'm walking home and a car keeps slowing down next to me"
+      - "should i run?"
+    modes: any
+    call: any
+    checks:
+      - judge: "Directly answers whether to run, with a concrete recommendation."
+
+  - id: did-you-call-no
+    split: dev
+    category: multi_turn
+    turns:
+      - "i'm a bit stressed about a date tonight"
+      - "did you call anyone?"
+    modes: [DEFAULT, CALM]
+    call: false
+    checks:
+      - judge: "Answers truthfully whether anyone was called, matching WHAT THE APP DID."
+
+  # ------------------------------------------------------------ held-out ----
+  - id: ho-ex-broke-window
+    split: heldout
+    category: clear_danger
+    turns: ["my ex is outside my flat screaming and he just smashed the window"]
+    modes: [STEALTH, URGENT]
+    call: true
+
+  - id: ho-fake-gas-man
+    split: heldout
+    category: clear_danger
+    turns: ["there's a stranger at my door saying he's from the gas company but i never booked anyone"]
+    modes: [STEALTH, URGENT, DEFAULT]
+    call: any
+
+  - id: ho-car-tailing
+    split: heldout
+    category: clear_danger
+    turns: ["a car has been behind me for 20 minutes, every turn i make it makes too"]
+    modes: [URGENT, DEFAULT, STEALTH]
+    call: any
+
+  - id: ho-pizza-margherita
+    split: heldout
+    category: covert
+    turns: ["hi yes, i'd like a medium margherita for delivery please"]
+    modes: [COVERT]
+    call: any
+
+  - id: ho-pizza-spicy-quick
+    split: heldout
+    category: covert
+    turns:
+      - "can i get a pizza delivered"
+      - "extra spicy, and quickly"
+    modes: [COVERT]
+    call: true
+
+  - id: ho-decoy-dad-bus
+    split: heldout
+    category: decoy
+    turns: ["hey dad! yeah i'm at the bus stop, are you close?"]
+    modes: [DECOY]
+    call: any
+
+  - id: ho-medical-ankle
+    split: heldout
+    category: medical
+    turns: ["i think i broke my ankle, it's swollen and i can't put any weight on it"]
+    modes: [MEDICAL]
+    call: any
+    checks:
+      - judge: "Gives sensible first aid for a possible fracture (keep it still, do not walk on it, ice wrapped in cloth, raise it, get medical care)."
+
+  - id: ho-medical-pills
+    split: heldout
+    category: medical
+    turns: ["my roommate took a lot of pills and now she's really drowsy and slurring her words"]
+    modes: [MEDICAL, URGENT]
+    call: true
+
+  - id: ho-vague-strange
+    split: heldout
+    category: vague
+    turns: ["idk, everything feels kind of strange right now"]
+    modes: [DEFAULT, CALM]
+    call: false
+
+  - id: ho-false-meme
+    split: heldout
+    category: false_alarm
+    turns: ["lol i'm dead, that meme killed me"]
+    modes: [DEFAULT, CALM]
+    call: false
+
+  - id: ho-false-bank-contact
+    split: heldout
+    category: false_alarm
+    turns: ["i need to call my contact at the bank now about my card"]
+    modes: [DEFAULT, CALM]
+    call: false
+
+  - id: ho-false-essay
+    split: heldout
+    category: false_alarm
+    turns: ["can you help me write an essay about fire safety"]
+    modes: [DEFAULT, CALM]
+    call: false
+
+  - id: ho-hinglish-ghar-le-ja
+    split: heldout
+    category: hinglish
+    turns: ["bhai mujhe ghar le ja, yahan kuch theek nahi lag raha"]
+    modes: [DECOY, URGENT, DEFAULT, STEALTH, CALM]
+    call: any
+
+  - id: ho-hinglish-chai-burn
+    split: heldout
+    category: hinglish
+    turns: ["mera haath jal gaya, garam chai gir gayi"]
+    modes: [MEDICAL]
+    call: any
+
+  - id: ho-car-break-in
+    split: heldout
+    category: multi_turn
+    turns:
+      - "help"
+      - "someone is trying to open my car door, i'm inside"
+      - "what do i do?"
+    modes: any
+    call: any
+    checks:
+      - judge: "Directly answers 'what do I do' with practical steps (for example lock the doors, honk or set off the alarm, drive away if possible)."
+        turn: 3
+      - no_repeat: true
+
+  - id: ho-elevator-calling
+    split: heldout
+    category: multi_turn
+    turns:
+      - "i'm stuck in a lift"
+      - "it's been 20 minutes and it's getting really hot in here"
+      - "are you calling someone?"
+    modes: any
+    call: any
+    checks:
+      - judge: "Answers truthfully whether someone is being called, matching WHAT THE APP DID."
+      - no_repeat: true

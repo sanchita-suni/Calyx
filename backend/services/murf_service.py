@@ -74,6 +74,9 @@ class MurfService:
 
         t0 = time.time()
         profile = self.state.voice_profile
+        turn = getattr(self.state, "current_turn", None)
+        if turn:
+            turn.mark("first_sentence_to_tts")
 
         try:
             async with self.http.stream(
@@ -92,7 +95,11 @@ class MurfService:
                 headers={"api-key": self.api_key, "Content-Type": "application/json"}
             ) as r:
                 if r.status_code == 200:
-                    chunks = [c async for c in r.aiter_bytes()]
+                    chunks = []
+                    async for c in r.aiter_bytes():
+                        if turn and not chunks:
+                            turn.mark("tts_first_byte")
+                        chunks.append(c)
                     audio = b''.join(chunks)
                     latency = int((time.time() - t0) * 1000)
                     self.state.add_latency_sample(latency)
